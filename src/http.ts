@@ -16,6 +16,22 @@ export interface HttpOptions {
    * cannot attach a static header, so a secret URL is the practical option there.
    */
   token?: string
+  /** How long an MCP session may sit with no request in progress before it is closed. */
+  sessionIdleMs?: number
+}
+
+/**
+ * Hosted clients open a session per burst of calls and rarely send DELETE, and
+ * each one holds its own server with every tool registered. A client that comes
+ * back after this gets the 404 that tells it to reinitialise.
+ */
+const SESSION_IDLE_MS = 60 * 60 * 1000
+
+interface Session {
+  transport: StreamableHTTPServerTransport
+  /** Requests in progress, an open SSE stream included. */
+  open: number
+  lastUsed: number
 }
 
 function tokenMatches(expected: string, provided: string): boolean {
@@ -103,7 +119,17 @@ async function readBody(req: http.IncomingMessage): Promise<unknown> {
  * outbound-only tunnel, not a directly exposed port.
  */
 export async function serveHttp(options: HttpOptions): Promise<http.Server> {
-  const transports = new Map<string, StreamableHTTPServerTransport>()
+  const sessions = new Map<string, Session>()
+  const idleMs = options.sessionIdleMs ?? SESSION_IDLE_MS
+
+  /** Counts a request against its session until the response is over. */
+  const hold = (session: Session, res: http.ServerResponse): void => {
+    session.open++
+    res.once('close', () => {
+      session.open--
+      session.lastUsed = Date.now()
+    })
+  }
 
   /** Returns true when the request carries the shared secret. */
   const authorize = (req: http.IncomingMessage, url: URL): boolean => {
@@ -211,11 +237,12 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       res.setHeader('access-control-expose-headers', 'mcp-session-id')
 
       const sessionId = req.headers['mcp-session-id']
-      const existing = typeof sessionId === 'string' ? transports.get(sessionId) : undefined
+      const existing = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined
 
       if (existing) {
         mcpSession = sessionId as string
-        await existing.handleRequest(req, res, req.method === 'POST' ? await readBody(req) : undefined)
+        hold(existing, res)
+        await existing.transport.handleRequest(req, res, req.method === 'POST' ? await readBody(req) : undefined)
         return
       }
 
@@ -242,15 +269,17 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
         sessionIdGenerator: () => randomUUID(),
         onsessioninitialized: id => {
           mcpSession = id
-          transports.set(id, transport)
+          sessions.set(id, session)
         },
         onsessionclosed: id => {
-          transports.delete(id)
+          sessions.delete(id)
         },
       })
       transport.onclose = () => {
-        if (transport.sessionId) transports.delete(transport.sessionId)
+        if (transport.sessionId) sessions.delete(transport.sessionId)
       }
+      const session: Session = { transport, open: 0, lastUsed: Date.now() }
+      hold(session, res)
 
       await createServer().connect(transport)
       await transport.handleRequest(req, res, await readBody(req))
@@ -259,6 +288,16 @@ export async function serveHttp(options: HttpOptions): Promise<http.Server> {
       else res.end()
     }
   })
+
+  const sweep = setInterval(() => {
+    for (const [id, session] of sessions) {
+      if (session.open > 0 || Date.now() - session.lastUsed < idleMs) continue
+      sessions.delete(id)
+      void session.transport.close().catch(() => {})
+    }
+  }, Math.min(idleMs, 60_000))
+  sweep.unref()
+  server.once('close', () => clearInterval(sweep))
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)

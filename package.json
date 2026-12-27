@@ -16,7 +16,7 @@
     "build": "tsc",
     "watch": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "npm run build && node scripts/test-asks.mjs && node scripts/check-relay.mjs && node scripts/check-allow.mjs && node scripts/check-t3.mjs && node scripts/check-files.mjs && node scripts/check-tracking.mjs && node scripts/check-retired.mjs",
+    "test": "npm run build && node scripts/test-asks.mjs && node scripts/check-relay.mjs && node scripts/check-allow.mjs && node scripts/check-t3.mjs && node scripts/check-files.mjs && node scripts/check-tracking.mjs && node scripts/check-retired.mjs && node scripts/check-sessions.mjs",
     "prepare": "npm run build"
   },
   "keywords": [
