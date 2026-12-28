@@ -407,6 +407,9 @@ ${JSON.stringify(lastCli())}`)
       JSON.stringify({ type: 'error', runId: 'rf', failure: { message: 'No conversation to resume. Send the message again.' } }))
     db.close()
   }
+  // The fake CLI writes no message into T3, so drop the sends it would leave waiting.
+  const wait = await import('../dist/t3wait.js')
+  for (const sent of wait.owedTo('thr-c1')) wait.forget('thr-c1', sent.cursor)
   const failedShow = await call('t3_thread_show', { thread: 'Review: PR 4' })
   check(/SPEAK: Review: PR 4 failed[^\n]*No conversation to resume\. Send the message again\./.test(failedShow.text), 'a failed thread says why and to send again', failedShow.text)
   const byProject = await call('t3_thread_show', { thread: 'map my lot manager' })
@@ -422,7 +425,7 @@ ${JSON.stringify(lastCli())}`)
   const showCalls = cliCalls().length
   const shown = await call('t3_thread_show', { thread: 'release notes', messages: 2 })
   check(
-    /SPEAK: Write release notes is done\. No reply to the latest message yet\. The one before was: Done - notes are in RELEASE\.md\.$/m.test(shown.text),
+    /SPEAK: Write release notes is done\. No reply to the latest message yet\. The one before was: Done - notes are in RELEASE\.md\. More detail below\.$/m.test(shown.text),
     'show speaks the status and the last reply, plain and on one line',
     shown.text,
   )
@@ -444,6 +447,90 @@ ${JSON.stringify(lastCli())}`)
     db.close()
     const stale = await call('t3_thread_show', { thread: 'release notes' })
     check(/SPEAK: Write release notes is done\. It finished without a written reply\.$/m.test(stale.text), 'a reply from before a silent turn is not read out', stale.text)
+  }
+  // A long reply comes back whole, and the spoken line stops at the end of a sentence.
+  {
+    const db = new DatabaseSync(process.env.T3_STATE_DB)
+    const id = shown.text.match(/thread=(\S+)\]/)[1]
+    const insert = db.prepare("insert into orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) values (?, ?, ?, ?, ?)")
+    const add = (key, role, at, body) => insert.run(key, id, role, at, JSON.stringify({ id: key, text: body }))
+    const sentence = n => `Point ${n} is that the relay hands over every word of this reply, e.g. number ${n}.`
+    const long = Array.from({ length: 90 }, (_, n) => sentence(n)).join('\n')
+    const older = `An older note. ${'o'.repeat(2000)} END-OF-OLDER`
+    add('older', 'assistant', '2027-02-01T00:00:00.000Z', older)
+    add('long', 'assistant', '2027-02-02T00:00:00.000Z', long)
+    const big = await call('t3_thread_show', { thread: 'release notes' })
+    check(long.length > 5000 && big.text.includes(long) && big.text.includes(older) && !/…|INCOMPLETE/.test(big.text), 'a reply of several thousand characters comes back whole, and so do older messages', big.text.slice(0, 600))
+    const spoken = /SPEAK: (.*)/.exec(big.text)[1]
+    check(/number 1\. There is more, and I have all of it\.$/.test(spoken) && spoken.length < 320, 'the spoken line ends on a whole sentence and says there is more', spoken)
+
+    const huge = Array.from({ length: 1500 }, (_, n) => sentence(n)).join('\n')
+    add('huge', 'assistant', '2027-02-03T00:00:00.000Z', huge)
+    let part = (await call('t3_thread_show', { thread: 'release notes', messages: 1 })).text
+    check(/^\[t3 state=shown[^\n]*\nSPEAK: [^\n]*\nINCOMPLETE: this is part 1 of 3, 2 remain\./.test(part), 'a result too large for one response says how many parts remain', part.slice(0, 500))
+    const bodies = []
+    for (let n = 2; ; n++) {
+      // Each part is framed by the same note above and below it.
+      const note = /(?:INCOMPLETE: this is part|This is part) \d+ of \d+[^\n]*/.exec(part)[0]
+      bodies.push(part.slice(part.indexOf(note) + note.length + 2, part.lastIndexOf(note) - 2))
+      const next = /read_more result="([^"]+)" part=(\d+)/.exec(note)
+      if (!next) break
+      part = (await call('read_more', { result: next[1], part: Number(next[2]) })).text
+    }
+    check(bodies.length === 3 && bodies.join('').includes(huge), 'the parts join up to the whole reply', `${bodies.length}`)
+    const gone = await call('read_more', { result: 'r0-0', part: 2 })
+    check(gone.isError && /no longer held/.test(gone.text), 'a part no longer held is an error, not an empty answer', gone.text)
+    db.prepare("delete from orchestration_v2_projection_messages where message_id in ('older', 'long', 'huge')").run()
+    db.close()
+  }
+  // Waiting for an answer: a send returns a cursor, and a check with it waits for the whole answer.
+  {
+    const db = new DatabaseSync(process.env.T3_STATE_DB)
+    db.prepare('insert into orchestration_v2_projection_threads values (?, ?, ?, ?, null, null, ?)')
+      .run('thr-w', '22222222-2222-4222-8222-222222222222', 'Waiting room', '2026-12-10T07:00:00Z', JSON.stringify({ lineage: { relationshipToParent: null }, settledAt: null }))
+    const run = (id, ordinal, status) =>
+      db.prepare('insert into orchestration_v2_projection_runs (run_id, thread_id, ordinal, status, requested_at) values (?, ?, ?, ?, ?)')
+        .run(id, 'thr-w', ordinal, status, new Date().toISOString())
+    let key = 0
+    const write = (role, runId, body) => {
+      const id = `w${++key}`
+      db.prepare('insert into orchestration_v2_projection_messages (message_id, thread_id, role, created_at, payload_json) values (?, ?, ?, ?, ?)')
+        .run(id, 'thr-w', role, new Date().toISOString(), JSON.stringify({ id, text: body, runId }))
+    }
+    const finish = id => db.prepare("update orchestration_v2_projection_runs set status = 'completed' where run_id = ?").run(id)
+    const tick = () => new Promise(resolve => setTimeout(resolve, 20))
+    const cursorOf = r => /cursor="([^"]+)"/.exec(r.text)[1]
+    write('assistant', 'w-old', 'OLD answer to an old question.')
+
+    run('w-a', 1, 'running')
+    const first = await call('t3_thread_send', { thread: 'Waiting room', message: 'what is pending' })
+    check(/state=sent thread=thr-w cursor="/.test(first.text) && /do NOT have the answer yet/.test(first.text) && /t3_thread_show thread="thr-w" since="/.test(first.text), 'a send gives a cursor and the next step', first.text)
+    write('user', 'w-a', 'what is pending')
+    write('assistant', 'w-a', 'Part one of the answer.')
+    const early = await call('t3_thread_show', { thread: 'Waiting room', since: cursorOf(first) })
+    check(/state=working/.test(early.text) && /still working/.test(early.text) && !/OLD answer|Part one/.test(early.text) && cursorOf(early) === cursorOf(first), 'an unfinished answer reads as still working, with no older reply in its place', early.text)
+
+    const started = Date.now()
+    setTimeout(() => { write('assistant', 'w-a', 'Part two, the rest.'); finish('w-a') }, 1500)
+    const full = await call('t3_thread_show', { thread: 'Waiting room', since: cursorOf(first) })
+    check(/state=finished/.test(full.text) && full.text.includes('Part one of the answer.\n\nPart two, the rest.') && !/OLD answer/.test(full.text) && Date.now() - started < 10_000, 'a check waits for the finish and returns every message of the answer, in order', full.text)
+
+    await tick()
+    run('w-b', 2, 'running')
+    const second = await call('t3_thread_send', { thread: 'Waiting room', message: 'first question' })
+    write('user', 'w-b', 'first question')
+    write('assistant', 'w-b', 'Never collected answer.')
+    finish('w-b')
+    await tick()
+    const third = await call('t3_thread_send', { thread: 'Waiting room', message: 'second question' })
+    check(/EARLIER ANSWER NOT YET COLLECTED/.test(third.text) && third.text.includes('Never collected answer.') && !second.isError, 'the next call includes an answer nobody collected', third.text)
+    run('w-c', 3, 'running')
+    write('user', 'w-c', 'second question')
+    write('assistant', 'w-c', 'Answer to the second.')
+    finish('w-c')
+    const last = await call('t3_thread_show', { thread: 'Waiting room' })
+    check(/state=finished/.test(last.text) && last.text.includes('Answer to the second.') && !/Never collected|Part one/.test(last.text), 'a collected answer is not given again as new', last.text)
+    db.close()
   }
   const quiet = await call('t3_thread_show', { thread: 'Redesign homepage' })
   check(/SPEAK: Redesign homepage needs an answer\. No reply yet\./.test(quiet.text), 'show reports a pending question and no reply yet', quiet.text)

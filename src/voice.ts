@@ -9,7 +9,7 @@ import { brief, logCall, size } from './log.js'
  *
  * CarPlay only offers voice, and ChatGPT's voice mode cannot reach MCP
  * connectors at all, so this bypasses MCP entirely: plain text in, plain text
- * out, short enough to be read aloud while driving.
+ * out, ready to be read aloud while driving.
  */
 
 /**
@@ -32,17 +32,9 @@ function speakable(input: string): string {
     .trim()
 }
 
-/** Keep an utterance short enough to stay listenable at the wheel. */
-function trim(text: string, max = 700): string {
-  if (text.length <= max) return text
-  const cut = text.slice(0, max)
-  const stop = Math.max(cut.lastIndexOf('. '), cut.lastIndexOf(', '))
-  return `${cut.slice(0, stop > max / 2 ? stop + 1 : max)} … Ask for the rest if you want it.`
-}
-
 function answerFrom(turns: Awaited<ReturnType<typeof collectSince>>['turns']): string {
   const spoken = turns.filter(t => t.role === 'assistant' && t.text.trim()).at(-1)
-  return spoken ? trim(speakable(spoken.text)) : ''
+  return spoken ? speakable(spoken.text) : ''
 }
 
 /** Deliver a prompt and answer immediately if the session is quick about it. */

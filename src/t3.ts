@@ -375,6 +375,7 @@ export interface T3Message {
   role: string
   text: string
   at?: string
+  runId?: string
 }
 
 /**
@@ -429,17 +430,60 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
     )
       .map(row => {
         let text = ''
+        let runId: string | undefined
         try {
-          const payload = JSON.parse(String(row.payload ?? '{}')) as { text?: unknown }
+          const payload = JSON.parse(String(row.payload ?? '{}')) as { text?: unknown; runId?: unknown }
           text = typeof payload.text === 'string' ? payload.text : ''
+          if (typeof payload.runId === 'string') runId = payload.runId
         } catch {
           // A payload this relay cannot read is skipped, not guessed at.
         }
-        return { role: String(row.role ?? ''), text, at: String(row.at ?? '') }
+        return { role: String(row.role ?? ''), text, at: String(row.at ?? ''), ...(runId ? { runId } : {}) }
       })
       .filter(message => message.text.trim().length > 0)
       .reverse(),
   )
+}
+
+export interface ThreadSince {
+  messages: { role: string; text: string; at: string; runId?: string }[]
+  runs: { id: string; status: string; requestedAt: string }[]
+  /** Questions or approvals the thread is waiting on the user for. */
+  pending: number
+}
+
+/** Everything a thread has written and been sent since `from`, with where its runs stand. */
+export function readThreadSince(threadId: string, from: string): Promise<ThreadSince> {
+  return withDb(query => ({
+    messages: query(
+      'select role, created_at as at, payload_json as payload from orchestration_v2_projection_messages ' +
+        "where thread_id = ? and created_at >= ? and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0 " +
+        'order by created_at',
+      threadId,
+      from,
+    ).map(row => {
+      let payload: { text?: unknown; runId?: unknown } = {}
+      try {
+        payload = JSON.parse(String(row.payload ?? '{}')) as typeof payload
+      } catch {
+        // A payload this relay cannot read is skipped, not guessed at.
+      }
+      return {
+        role: String(row.role ?? ''),
+        text: typeof payload.text === 'string' ? payload.text : '',
+        at: String(row.at ?? ''),
+        ...(typeof payload.runId === 'string' ? { runId: payload.runId } : {}),
+      }
+    }),
+    runs: query(
+      'select run_id as id, status, requested_at as at from orchestration_v2_projection_runs where thread_id = ? order by ordinal',
+      threadId,
+    ).map(row => ({ id: String(row.id), status: String(row.status ?? ''), requestedAt: String(row.at ?? '') })),
+    pending: query(
+      "select 1 from orchestration_v2_projection_runtime_requests where thread_id = ? and status = 'pending'",
+      threadId,
+    ).length,
+  }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,18 +1183,51 @@ export function isBusy(status: string | undefined): boolean {
   return status === 'running' || status === 'preparing' || status === 'queued'
 }
 
-/** One speakable line from a reply: its first line, plain, short. */
-export function say(value: string, max = 160): string {
-  const line = value.split('\n').map(l => l.trim()).find(l => l.length > 0) ?? ''
-  const plain = line
-    // A link is spoken as its text, and a bare address not at all: nobody wants the id read out.
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+?(?=[.,;:!?)]*(?:\s|$))/gi, 'a link')
-    // The same for an id on its own: a UUID or a long hex run, with or without its prefix.
-    .replace(/\b(?:mcp:(?:launch:)?)?(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})\b/gi, 'an id')
-    .replace(/[*`#]/g, '')
-    .replace(/\s*—\s*/g, ' - ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  return plain.length > max ? `${plain.slice(0, max - 1).trimEnd()}…` : plain
+/** Markup and ids taken out of one line, so it can be read aloud. */
+function plain(line: string): string {
+  return (
+    line
+      // A link is spoken as its text, and a bare address not at all: nobody wants the id read out.
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+?(?=[.,;:!?)]*(?:\s|$))/gi, 'a link')
+      // The same for an id on its own: a UUID or a long hex run, with or without its prefix.
+      .replace(/\b(?:mcp:(?:launch:)?)?(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{24,})\b/gi, 'an id')
+      .replace(/^\s*[-+>]\s+/, '')
+      .replace(/[*`#]/g, '')
+      .replace(/\s*—\s*/g, ' - ')
+      .replace(/\s+/g, ' ')
+      .trim()
+  )
+}
+
+/** How much is comfortable to hear. Only whole sentences are spoken. */
+const SPOKEN_CHARS = 200
+/** A first sentence longer than this is not spoken at all, rather than cut. */
+const LONGEST_SENTENCE = 400
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' })
+
+/** The opening of a reply, to be spoken: whole sentences, saying so when there is more. */
+export function say(value: string): string {
+  const all = value
+    .replace(/```[\s\S]*?```/g, '\n')
+    .split('\n')
+    .map(plain)
+    // A lone rule or full stop is not a sentence.
+    .filter(line => /[\p{L}\p{N}]/u.test(line))
+    // A heading or list item ends where its line does.
+    .map(line => (/[.!?:;…。！？]["')\]]?$/.test(line) ? line : `${line}.`))
+    .flatMap(line => [...sentences.segment(line)].map(s => s.segment.trim()))
+  const first = all[0]
+  if (first === undefined) return ''
+  if (first.length > LONGEST_SENTENCE) return 'It is a long reply, and I have all of it.'
+  let spoken = first
+  let used = 1
+  while (used < all.length && spoken.length + 1 + all[used]!.length <= SPOKEN_CHARS) spoken += ` ${all[used++]}`
+  return used < all.length ? `${spoken} There is more, and I have all of it.` : spoken
+}
+
+/** A thread title from the message that starts it, when none is given. */
+export function titleFrom(message: string): string {
+  const line = plain(message.split('\n').find(l => l.trim().length > 0) ?? '')
+  return line.length > 80 ? `${line.slice(0, 79).trimEnd()}…` : line
 }
