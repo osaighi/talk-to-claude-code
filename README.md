@@ -211,7 +211,8 @@ HTTP mode binds `127.0.0.1:8787/mcp` by default and refuses to start without
 | `t3_thread_list` | Names your open T3 Code threads, in one project or all of them (settled ones are left out) |
 | `t3_thread_start` | Starts a T3 Code thread in a project (a worktree start needs a spoken yes) |
 | `t3_thread_send` | Sends a message to a T3 Code thread, named by its title |
-| `t3_thread_show` | A T3 Code thread's status and latest reply |
+| `t3_thread_show` | Waits for a T3 Code thread's answer, or gives its status and latest reply |
+| `read_more` | The later parts of a result too large for one response |
 | `t3_thread_settle` | Settles a T3 Code thread once its job is done, so it leaves the list (refuses a busy one) |
 | `t3_thread_steer` | Puts a message into a T3 Code thread's running turn, without stopping it |
 | `t3_thread_stop` | Stops a T3 Code thread's running turn, named by its title (leaves an idle one alone) |
@@ -332,8 +333,8 @@ collect them up front with three short questions.
 If your assistant cannot reach MCP connectors from its voice mode — several
 cannot — this route skips MCP altogether. Siri runs hands-free in CarPlay
 without any special entitlement, and a Shortcut can call a URL and speak the
-reply. These endpoints exist for that: plain text in, plain text out, short
-enough to be read aloud.
+reply. These endpoints exist for that: plain text in, plain text out, ready to
+be read aloud.
 
 ```
 GET|POST /voice/ask?session=<name>&message=<text>&wait=15
@@ -436,8 +437,12 @@ projects match by title or folder name, threads by title, and ids work too.
 
   T3 cannot be told which turn to steer, so the message reaches whichever turn is running when it
   arrives.
-- `t3_thread_show` returns the thread's status and the first line of its latest reply as the
-  SPEAK line, with recent messages below it for the client.
+- `t3_thread_send`, `t3_thread_steer` and `t3_thread_start` return a cursor. `t3_thread_show` with
+  that cursor as `since` waits inside the call for the answer and returns every message of it, or
+  `state=working` to check again. An answer nobody collected is added to the next send or check on
+  that thread (remembered until the relay restarts).
+- Replies are never cut. The SPEAK line carries whole opening sentences and says when there is more.
+  A result too large for one response comes in parts, fetched with `read_more`.
 - `t3_thread_settle` settles a thread once its job is done, so it leaves the list. The assistant is told to use it only
   after `t3_thread_show` shows the thread's job is done. It refuses a thread that is working,
   queued or waiting on an answer, and changes nothing then: first from the database, then from

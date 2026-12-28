@@ -15,6 +15,8 @@ import {
   type Turn,
 } from './transcript.js'
 import { brief, errorType, logCall, size } from './log.js'
+import { firstPart, readPart } from './pages.js'
+import { checkSends, forget, owedTo, remember, sentAt as sentWith, type Checked, type Sent } from './t3wait.js'
 import {
   settleThread,
   steerThread,
@@ -30,6 +32,7 @@ import {
   runCli,
   safeTitle,
   say,
+  titleFrom,
   statusWord,
   cliWaitCap,
   readMessages,
@@ -37,6 +40,8 @@ import {
   type T3Message,
   isWrittenReply,
   workedSinceReply,
+  readRunReplies,
+  lastAskedAt,
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
@@ -50,6 +55,9 @@ export const receipts = new ReceiptListener()
 function text(body: string) {
   return { content: [{ type: 'text' as const, text: body }] }
 }
+
+/** A result that carries replies: never cut, and handed over in parts if one response cannot hold it. */
+const replyText = (body: string) => text(firstPart(body))
 
 function failure(err: unknown) {
   return { content: [{ type: 'text' as const, text: String(err instanceof Error ? err.message : err) }], isError: true }
@@ -312,6 +320,16 @@ const ROUTING_RULE =
   'and let the session look. Answer in your own voice only when the user asks about you, or about how ' +
   'this connector itself works.\n\n'
 
+/** High in the instructions: Claude Code cuts them off partway down. */
+const WHOLE_ANSWERS =
+  'Whole answers: when the user asks something, give them the whole answer, not its first lines. A SPEAK ' +
+  'line is only the opening: answer from the full reply below it. If a result says parts remain, fetch them ' +
+  'all with read_more before answering. After sending to a T3 thread you do not have its answer: call ' +
+  't3_thread_show with the cursor until state=finished. state=working means connected and still busy, so ' +
+  'never say you cannot connect. When a call fails, an answer is incomplete, or the user reports a ' +
+  'problem, send Master-Orchestrator the exact words and time at once (t3_thread_send ' +
+  'thread="Master-Orchestrator"), or by whichever connector still works.\n\n'
+
 const RELAY_DISCIPLINE =
   'Relay discipline: you are a conduit to another agent, not an intermediary who improves on either side. ' +
   "Pass the user's request through word for word, in their original language — never rephrase, translate, " +
@@ -328,8 +346,8 @@ export function speak(turn: Turn): string {
     const unique = [...new Set(turn.tools)]
     return `Running ${unique.join(', ')}`
   }
-  const line = turn.text.split('\n').find(l => l.trim().length > 0)?.trim() ?? ''
-  return line.length > 140 ? `${line.slice(0, 140)}…` : line || 'Thinking'
+  // The callers end the sentence themselves.
+  return say(turn.text).replace(/\.$/, '') || 'Thinking'
 }
 
 /** Sits on the parameter the client is about to fill in — the highest-leverage spot. */
@@ -460,7 +478,7 @@ export async function collectSince(
   // client has something to say; without it, thinking time looks like a hang.
   let lastBeat = Date.now()
   const deadline = Date.now() + budgetMs
-  let turns = await readTurns(session.sessionId, { since, limit: 50 })
+  let turns = await readTurns(session.sessionId, { since, limit: Infinity })
   let status = (await refresh(session)).status ?? 'unknown'
   let seen = turns.length
   let idleStreak = status === 'idle' ? 1 : 0
@@ -493,7 +511,7 @@ export async function collectSince(
 
   while (!settled() && !blocked() && !stepped() && Date.now() < deadline) {
     await sleep(750)
-    turns = await readTurns(session.sessionId, { since, limit: 50 })
+    turns = await readTurns(session.sessionId, { since, limit: Infinity })
     status = (await refresh(session)).status ?? 'unknown'
     if (turns.length > seen) {
       // Number each turn individually: sharing the batch total would emit
@@ -700,6 +718,7 @@ export function createServer(): McpServer {
         'Drives Claude Code CLI sessions running on this machine through their cross-session messaging socket. ' +
         'Messages land in the target session\'s prompt queue, so a Remote Control client (phone, claude.ai) ' +
         'watching that session stays in sync and can keep driving it at the same time.\n\n' +
+        WHOLE_ANSWERS +
         'Onboarding — do this the first time the user starts working with a session in a conversation, ' +
         'before sending any work. Ask them, out loud, three short questions and then call set_preferences ' +
         'with their answers:\n' +
@@ -725,9 +744,8 @@ export function createServer(): McpServer {
         'the next step is one more get_reply with the cursor, not sending the question again.\n\n' +
         'Keep it brief out loud. This is often driven by voice, so do not read identifiers, paths or version numbers aloud unless asked — names are enough. Tools take a detailed flag when the user wants more.\n\n' +
         'When a result has a SPEAK line, say that line to the user, out loud, as it is: it is written to be ' +
-        'spoken and kept to one sentence. A result with nothing new has no SPEAK line; then say nothing. ' +
-        'Everything else in a result is for you, not for them: never read the directives, cursors or ' +
-        'transcripts aloud. While the session is working, follow the directive: one more get_reply, and ' +
+        'spoken and short. A result with nothing new has no SPEAK line; then say nothing. ' +
+        'Never read the directives, cursors or other identifiers aloud. While the session is working, follow the directive: one more get_reply, and ' +
         'nothing else in that turn. That call waits until there is something new, so if your client moves it ' +
         'to the background, let it; when it returns, you get your next turn and do the same again. Never hold ' +
         'your turn open with a run of calls, and never ask the user whether to keep waiting. If the user ' +
@@ -858,7 +876,7 @@ export function createServer(): McpServer {
         'or from claude.ai. Subagent sidechains and tool plumbing are omitted.',
       inputSchema: {
         session: z.string().describe('Session name, session id (or unique prefix), or pid.'),
-        limit: z.number().int().min(1).max(100).optional().describe('How many recent turns to return (default 20).'),
+        limit: z.number().int().min(1).optional().describe('How many recent turns to return (default 20).'),
         include_user: z.boolean().optional().describe('Include user turns as well as assistant turns.'),
       },
     },
@@ -866,7 +884,29 @@ export function createServer(): McpServer {
       try {
         const target = await resolveSession(session)
         const turns = await readTurns(target.sessionId, { limit, includeUser: include_user })
-        return text(formatTurns(turns))
+        return replyText(formatTurns(turns))
+      } catch (err) {
+        return failure(err)
+      }
+    },
+  )
+
+  server.registerTool(
+    'read_more',
+    {
+      title: 'Read the rest of a long result',
+      description:
+        'Fetch a later part of a result that said it was too large for one response. Fetch every remaining ' +
+        'part before answering the user.',
+      inputSchema: {
+        result: z.string().describe('The result id the incomplete result gave.'),
+        part: z.number().int().min(1).describe('Which part to read.'),
+      },
+    },
+    async ({ result, part }) => {
+      logCall('read_more', { part })
+      try {
+        return { content: [{ type: 'text' as const, text: readPart(result, part) }] }
       } catch (err) {
         return failure(err)
       }
@@ -1001,7 +1041,7 @@ export function createServer(): McpServer {
       return text(
         `[session=${label} state=failed cursor="${from}"]\n` +
           `SPEAK: Your message to ${label} did not get through.\n` +
-          `STOP POLLING. T3 reported: ${brief(pending.failed, 200)}. Ask the user whether to send it again.`,
+          `STOP POLLING. T3 reported: ${pending.failed}. Ask the user whether to send it again.`,
       )
     }
     if (pending?.inFlight) {
@@ -1078,7 +1118,7 @@ export function createServer(): McpServer {
       { returnOnStep: true },
     )
     logCall(`${tool}.result`, { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
-    return text(renderProgress(label, progress, await isT3Session(target.sessionId)) + damaged)
+    return replyText(renderProgress(label, progress, await isT3Session(target.sessionId)) + damaged)
   }
 
   server.registerTool(
@@ -1208,7 +1248,7 @@ export function createServer(): McpServer {
         const progress = await collectSince(target, since, budget, progressReporter(extra as HandlerExtra, server))
         logCall('ask.result', { sessionId: target.sessionId, state: progress.done ? 'finished' : 'working', turns: progress.turns.length })
         const rendered = renderProgress(label, progress, await isT3Session(target.sessionId))
-        return text(prompt.answer ? `${rendered}\n${ANSWERED_NOTE}` : rendered)
+        return replyText(prompt.answer ? `${rendered}\n${ANSWERED_NOTE}` : rendered)
       } catch (err) {
         return failure(withThreadHint(err))
       }
@@ -1422,8 +1462,10 @@ async function loggedCall(
   logCall(tool, detail)
   try {
     const out = await body(startedAt)
-    logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, ...out.extra })
-    return text(out.text)
+    const result = tool.startsWith('t3_') ? replyText(out.text) : text(out.text)
+    // What this call actually handed over, which for a result in parts is less than all of it.
+    logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, chars: result.content[0]!.text.length, ...out.extra })
+    return result
   } catch (err) {
     logCall(`${tool}.error`, {
       ms: Date.now() - startedAt,
@@ -1442,6 +1484,88 @@ async function loggedCall(
 const FINISHED = new Set(['completed', 'failed', 'interrupted'])
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/** What a send says next: the answer is not in this result. */
+const collectNext = (threadId: string, cursor: string) =>
+  'You do NOT have the answer yet. ' +
+  `Next required call: t3_thread_show thread="${threadId}" since="${cursor}". It waits for the answer. ` +
+  'While it says state=working the thread is busy and the connection is fine: check again the same way. ' +
+  'Do not send it again.'
+
+/** The finished answers in a check, as a result body, and they count as collected. */
+function handOver(threadId: string, checked: Checked): string {
+  for (const sent of [...checked.done, ...checked.lost]) forget(threadId, sent.cursor)
+  const { replies, done, lost } = checked
+  const count = `${replies.length} message${replies.length === 1 ? '' : 's'}`
+  return [
+    done.length > 1 ? `This covers ${done.length} messages of the user's whose answers had not been collected. Tell them so.` : '',
+    ...lost.map(s => `This message never appeared in the thread, so tell the user it did not get through: ${s.text ?? '(unknown)'}`),
+    replies.length > 0
+      ? `The whole answer, ${count} in order. Answer the user from all of it:\n${replies.map(r => r.text.trim()).join('\n\n')}`
+      : done.length > 0
+        ? 'The turn ended without a written reply.'
+        : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+/** Answers that finished and were never collected, added to the next result about that thread. */
+async function uncollected(threadId: string): Promise<string> {
+  const sends = owedTo(threadId)
+  if (sends.length === 0) return ''
+  const checked = await checkSends(threadId, sends).catch(() => undefined)
+  if (!checked || checked.done.length + checked.lost.length === 0) return ''
+  return `\n\nEARLIER ANSWER NOT YET COLLECTED. Tell the user about it too.\n${handOver(threadId, checked)}`
+}
+
+/**
+ * Wait, inside one call, for the answers to what was sent to a thread: the
+ * T3 counterpart of get_reply.
+ */
+async function awaitAnswer(threadId: string, name: string, sends: Sent[], startedAt: number) {
+  let checked = await checkSends(threadId, sends)
+  const left = () => CALL_CEILING_MS - (Date.now() - startedAt)
+  while (checked.done.length + checked.lost.length === 0 && checked.thread.pending === 0 && left() > 1_000) {
+    await sleep(Math.min(750, left() - 750))
+    checked = await checkSends(threadId, sends)
+  }
+  const asking = checked.thread.pending > 0
+  const open = checked.open[0]
+  const state = asking ? 'needs_answer' : open ? 'working' : 'finished'
+  const status = checked.thread.runs.at(-1)?.status
+  const answered = checked.done.length > 0
+  const body = handOver(threadId, checked)
+  const opening = say(checked.replies.map(r => r.text).join('\n'))
+  let failed = ''
+  if (status === 'failed' && !open) {
+    const reason = await readRunError(threadId)
+    failed = `${name} failed. ${reason ? say(reason) : 'Send it again if you still want it done.'}`
+  }
+  const spoken = asking
+    ? `${name} needs an answer from you. ${opening}`
+    : failed ||
+      (answered
+        ? `${name} answered. ${opening || 'It finished without a written reply.'}`
+        : open
+          ? `${name} is still working on it. I'm connected and will check again.`
+          : `Your message to ${name} did not get through.`)
+  const next = asking
+    ? 'Ask the user the question, and send what they say with t3_thread_send. What the thread has written is here or in a later check.'
+    : open
+      ? `${answered ? 'A newer message is still being worked on. ' : 'Nothing is wrong with the connection: the thread is still working. '}` +
+        `Next required call: t3_thread_show thread="${threadId}" since="${open.cursor}". Do not send the message again, ` +
+        'and never tell the user you cannot connect.'
+      : ''
+  return {
+    text:
+      `[t3 state=${state} status=${status ?? 'idle'} thread=${threadId}${open ? ` cursor="${open.cursor}"` : ''}]\n` +
+      `SPEAK: ${spoken.trim()}` +
+      [body, next].filter(Boolean).map(part => `\n\n${part}`).join(''),
+    state,
+    extra: { thread: threadId, status, replies: checked.replies.length, waitedMs: Date.now() - startedAt },
+  }
+}
 
 function registerT3Tools(server: McpServer): void {
   server.registerTool(
@@ -1573,7 +1697,8 @@ function registerT3Tools(server: McpServer): void {
           }
 
           args.push(checkId(target.id, 'project id'), '-')
-          const name = cleanTitle || say(message, 80)
+          const name = cleanTitle || titleFrom(message)
+          const cursor = nextSentAt()
           const { stdout, ms, timedOut } = await runCli(args, {
             stdin: message,
             timeoutMs: cliBudget(startedAt),
@@ -1599,12 +1724,13 @@ function registerT3Tools(server: McpServer): void {
           } catch {
             // No id to report: a guessed one would point the follow-up at nothing.
           }
+          if (threadId) remember(threadId, cursor, message)
           return {
             text:
-              `[t3 state=started${threadId ? ` thread=${threadId}` : ''}]\n` +
+              `[t3 state=started${threadId ? ` thread=${threadId} cursor="${cursor}"` : ''}]\n` +
               `SPEAK: Started "${name}" in ${target.title}${worktree ? ' on a new worktree' : ''}.\n\n` +
               (threadId
-                ? `Check on it with t3_thread_show thread="${threadId}".`
+                ? collectNext(threadId, cursor)
                 : `T3 did not say the new thread's id. Find it with t3_thread_list project="${target.title}", ` +
                   `or check on it with t3_thread_show thread="${name}".`),
             state: 'started',
@@ -1637,27 +1763,34 @@ function registerT3Tools(server: McpServer): void {
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
         const busy = isBusy(target.status)
+        const cursor = nextSentAt()
+        const late = logLate('t3_thread_send', { thread: target.id })
         const { ms, timedOut } = await runCli(['thread', 'send', '--json', target.id, '-'], {
           stdin: message,
           timeoutMs: cliBudget(startedAt),
-          onLate: logLate('t3_thread_send', { thread: target.id }),
+          onLate: outcome => {
+            if (!outcome.ok) forget(target.id, cursor)
+            late(outcome)
+          },
         })
+        // Only now: a send that failed returns an error alone, and must not use up an earlier answer.
+        const earlier = timedOut ? '' : await uncollected(target.id)
+        remember(target.id, cursor, message)
         if (timedOut) {
           return {
             text:
-              `[t3 state=pending thread=${target.id}]\n` +
+              `[t3 state=pending thread=${target.id} cursor="${cursor}"]\n` +
               `SPEAK: T3 is slow right now; your message to ${target.title} is still on its way.\n\n` +
-              'The send is still running and was not cut off. Do not send it again: check with ' +
-              `t3_thread_show thread="${target.id}" in a minute.`,
+              `The send is still running and was not cut off. ${collectNext(target.id, cursor)}`,
             state: 'pending',
             extra: { thread: target.id, busy, cliMs: ms },
           }
         }
         return {
           text:
-            `[t3 state=sent thread=${target.id}]\n` +
+            `[t3 state=sent thread=${target.id} cursor="${cursor}"]\n` +
             `SPEAK: Sent to ${target.title}.${busy ? " It's busy, so it will pick this up next." : ''}\n\n` +
-            `Check on it with t3_thread_show thread="${target.id}".`,
+            `${collectNext(target.id, cursor)}${earlier}`,
           state: 'sent',
           extra: { thread: target.id, busy, cliMs: ms },
         }
@@ -1670,15 +1803,18 @@ function registerT3Tools(server: McpServer): void {
     {
       title: 'Check on a T3 Code thread',
       description:
-        'Say where a T3 Code thread stands: its status and its latest reply, spoken line first, with its ' +
-        'recent messages below for you.',
+        'Get a T3 Code thread\'s answer, or say where it stands. After sending it a message, call this with ' +
+        'the cursor as `since`: it waits for the answer and returns all of it, or says the thread is still ' +
+        'working, in which case call it again the same way. Answer the user from the whole answer, not the ' +
+        'spoken line alone.',
       inputSchema: {
         thread: z.string().min(1).describe('Thread title (or id).'),
         project: z.string().optional().describe('Project name, to narrow the thread lookup.'),
-        messages: z.number().int().min(1).max(10).optional().describe('How many recent messages to include (default 3).'),
+        messages: z.number().int().min(1).optional().describe('How many recent messages to include (default 3).'),
+        since: z.string().optional().describe('Cursor from t3_thread_send, t3_thread_steer, t3_thread_start or a previous check.'),
       },
     },
-    async ({ thread, project, messages }) => {
+    async ({ thread, project, messages, since }) => {
       describeClientOnce(server)
       return loggedCall('t3_thread_show', { thread, project, messages }, async startedAt => {
         const projectId = project ? (await resolveProject(project)).id : undefined
@@ -1694,10 +1830,20 @@ function registerT3Tools(server: McpServer): void {
           name = target.known.title || target.title
           rawStatus = target.known.status
           status = statusWord(rawStatus, target.known.pendingRequests)
-          all = await readMessages(target.id, 50)
+          const sends = [...owedTo(target.id)]
+          if (since !== undefined && !Number.isNaN(Date.parse(since)) && !sends.some(s => s.cursor === since)) {
+            sends.push(sentWith(target.id, since))
+          }
+          // Nothing sent from here but the thread is busy: wait for the turn it is on.
+          if (sends.length === 0 && isBusy(rawStatus) && target.known.pendingRequests === 0) {
+            const asked = await lastAskedAt(target.id)
+            if (asked) sends.push({ cursor: asked })
+          }
+          if (sends.length > 0) return awaitAnswer(target.id, name, sends, startedAt)
+          all = await readMessages(target.id, Math.max(50, messages ?? 0))
           source = 'db'
         } else {
-          const { stdout } = await runCli(['thread', 'show', '--messages', '50', '--json', target.id], {
+          const { stdout } = await runCli(['thread', 'show', '--messages', String(Math.max(50, messages ?? 0)), '--json', target.id], {
             timeoutMs: cliBudget(startedAt),
           })
           const out = parseJson(stdout) as {
@@ -1732,17 +1878,24 @@ function registerT3Tools(server: McpServer): void {
             `${name} failed${unanswered ? ' and did not deal with your latest message' : ''}. ` +
             (reason ? say(reason) : 'Send it again if you still want it done.')
         }
+        // An answer can be several messages of one turn.
+        const runId = (lastReply as T3Message | undefined)?.runId
+        const answer = runId === undefined ? (lastReply ? [lastReply] : []) : await readRunReplies(target.id, runId)
+        const whole = answer.map(m => (m.text ?? '').trim()).join('\n\n')
+        const about = stale || unanswered ? ' It does not answer the newest message.' : ''
         const shown = all
           .slice(-(messages ?? 3))
-          .map(m => {
-            const body = (m.text ?? '').trim()
-            return `[${m.role ?? '?'}] ${body.length > 600 ? `${body.slice(0, 600)}…` : body}`
-          })
+          .map(m =>
+            (runId === undefined ? m === lastReply : isWrittenReply(m) && (m as T3Message).runId === runId)
+              ? `[${m.role}] (in the latest reply, whole above)`
+              : `[${m.role ?? '?'}] ${(m.text ?? '').trim()}`,
+          )
         return {
           text:
             `[t3 state=shown status=${rawStatus ?? 'idle'} thread=${target.id}]\n` +
             `SPEAK: ${failed ?? `${name} ${status === 'needs an answer' ? 'needs an answer' : `is ${status}`}. ${reply}`}\n\n` +
-            (shown.length > 0 ? `Recent messages (for you, not to read aloud):\n${shown.join('\n\n')}` : 'No messages yet.'),
+            (whole ? `The latest written reply, whole.${about} Answer from all of it:\n${whole}\n\n` : '') +
+            (shown.length > 0 ? `Recent messages (for you):\n${shown.join('\n\n')}` : 'No messages yet.'),
           state: 'shown',
           extra: { thread: target.id, status: rawStatus, source },
         }
@@ -1898,6 +2051,7 @@ function registerT3Tools(server: McpServer): void {
         if (target.known && FINISHED.has(target.known.status ?? '')) {
           return idle(target.title, { status: target.known.status, source: 'db' })
         }
+        const cursor = nextSentAt()
         const result = await steerThread(target.id, message, {
           timeoutMs: cliBudget(startedAt),
           onLate: (outcome, delivery) =>
@@ -1916,7 +2070,12 @@ function registerT3Tools(server: McpServer): void {
           ...(result.reason ? { reason: brief(result.reason, 300) } : {}),
           ...(result.revokeError ? { revokeFailed: true } : {}),
         }
-        const reason = result.reason ? brief(result.reason, 300) : ''
+        const reason = result.reason ?? ''
+        let earlier = ''
+        if (result.outcome === 'sent' || result.outcome === 'unconfirmed') {
+          earlier = await uncollected(target.id)
+          remember(target.id, cursor, message)
+        }
         switch (result.outcome) {
           case 'idle':
             return idle(name, extra, revokeNote)
@@ -1940,10 +2099,10 @@ function registerT3Tools(server: McpServer): void {
           case 'unconfirmed':
             return {
               text:
-                `[t3 state=unconfirmed thread=${target.id}]\n` +
+                `[t3 state=unconfirmed thread=${target.id} cursor="${cursor}"]\n` +
                 `SPEAK: T3 did not confirm your message to ${name}; it may still have arrived.\n\n` +
                 `The message may have gone out, but T3 did not confirm it (${reason}). Do not send it again, ` +
-                `as a steer or with t3_thread_send: it could arrive twice. Check with ${check} in a minute.${revokeNote}`,
+                `as a steer or with t3_thread_send: it could arrive twice. Check with ${check} since="${cursor}".${revokeNote}${earlier}`,
               state: 'unconfirmed',
               extra,
             }
@@ -1952,9 +2111,9 @@ function registerT3Tools(server: McpServer): void {
             if (delivery === 'steered') {
               return {
                 text:
-                  `[t3 state=steered thread=${target.id}]\n` +
+                  `[t3 state=steered thread=${target.id} cursor="${cursor}"]\n` +
                   `SPEAK: Steered ${name}; it will read your message while it works.\n\n` +
-                  `Check on it with ${check}.${revokeNote}`,
+                  `${collectNext(target.id, cursor)}${revokeNote}${earlier}`,
                 state: 'steered',
                 extra,
               }
@@ -1969,9 +2128,9 @@ function registerT3Tools(server: McpServer): void {
                     : 'but T3 did not say it was steered'
             return {
               text:
-                `[t3 state=sent thread=${target.id} delivery=${brief(delivery, 40)}]\n` +
+                `[t3 state=sent thread=${target.id} delivery=${brief(delivery, 40)} cursor="${cursor}"]\n` +
                 `SPEAK: ${name} got your message, ${how}.\n\n` +
-                `T3 took the message. Do not send it again. Check on it with ${check}.${revokeNote}`,
+                `T3 took the message. ${collectNext(target.id, cursor)}${revokeNote}${earlier}`,
               state: 'sent',
               extra: { ...extra, delivery: brief(delivery, 40) },
             }
