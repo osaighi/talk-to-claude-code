@@ -478,6 +478,9 @@ ${JSON.stringify(lastCli())}`)
       part = (await call('read_more', { result: next[1], part: Number(next[2]) })).text
     }
     check(bodies.length === 3 && bodies.join('').includes(huge), 'the parts join up to the whole reply', `${bodies.length}`)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const logged = readFileSync(logFile, 'utf8').split('\n').filter(l => l.includes('"t3_thread_show.result"')).at(-1)
+    check(JSON.parse(logged).chars < huge.length, 'the log counts the characters this call handed over, not the whole result', logged)
     const gone = await call('read_more', { result: 'r0-0', part: 2 })
     check(gone.isError && /no longer held/.test(gone.text), 'a part no longer held is an error, not an empty answer', gone.text)
     db.prepare("delete from orchestration_v2_projection_messages where message_id in ('older', 'long', 'huge')").run()
@@ -530,6 +533,29 @@ ${JSON.stringify(lastCli())}`)
     finish('w-c')
     const last = await call('t3_thread_show', { thread: 'Waiting room' })
     check(/state=finished/.test(last.text) && last.text.includes('Answer to the second.') && !/Never collected|Part one/.test(last.text), 'a collected answer is not given again as new', last.text)
+
+    // An old cursor gives its own answer only, not the one to a later question.
+    const again = await call('t3_thread_show', { thread: 'Waiting room', since: cursorOf(first) })
+    check(again.text.includes('Part two, the rest.') && !/Never collected|Answer to the second/.test(again.text), "an old cursor does not collect a later question's answer", again.text)
+
+    // A send that fails leaves the earlier answer to be collected.
+    await tick()
+    run('w-d', 4, 'completed')
+    await call('t3_thread_send', { thread: 'Waiting room', message: 'third question' })
+    write('user', 'w-d', 'third question')
+    write('assistant', 'w-d', 'Answer to the third.')
+    process.env.T3_CLI = path.join(dir, 'no-such-cli')
+    const broke = await call('t3_thread_send', { thread: 'Waiting room', message: 'this one fails' })
+    process.env.T3_CLI = fakeCli
+    const kept = await call('t3_thread_show', { thread: 'Waiting room' })
+    check(broke.isError && kept.text.includes('Answer to the third.'), 'a failed send does not use up an uncollected answer', `${broke.text}\n${kept.text}`)
+
+    // One turn of many messages comes back whole.
+    run('w-e', 5, 'completed')
+    write('user', 'w-e', 'count them')
+    for (let n = 1; n <= 72; n++) write('assistant', 'w-e', `Step ${n}.`)
+    const many = await call('t3_thread_show', { thread: 'Waiting room' })
+    check(/Step 1\.\n/.test(many.text) && many.text.includes('Step 72.'), 'a turn of more than fifty messages is returned whole', many.text.slice(0, 600))
     db.close()
   }
   const quiet = await call('t3_thread_show', { thread: 'Redesign homepage' })

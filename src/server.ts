@@ -16,7 +16,7 @@ import {
 } from './transcript.js'
 import { brief, errorType, logCall, size } from './log.js'
 import { firstPart, readPart } from './pages.js'
-import { checkSends, forget, owedTo, remember, type Checked, type Sent } from './t3wait.js'
+import { checkSends, forget, owedTo, remember, sentAt as sentWith, type Checked, type Sent } from './t3wait.js'
 import {
   settleThread,
   steerThread,
@@ -40,6 +40,8 @@ import {
   type T3Message,
   isWrittenReply,
   workedSinceReply,
+  readRunReplies,
+  lastAskedAt,
   type LateOutcome,
 } from './t3.js'
 import { listFiles, readFile, ROOT_LABEL, searchFiles } from './files.js'
@@ -1460,8 +1462,10 @@ async function loggedCall(
   logCall(tool, detail)
   try {
     const out = await body(startedAt)
-    logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, chars: out.text.length, ...out.extra })
-    return tool.startsWith('t3_') ? replyText(out.text) : text(out.text)
+    const result = tool.startsWith('t3_') ? replyText(out.text) : text(out.text)
+    // What this call actually handed over, which for a result in parts is less than all of it.
+    logCall(`${tool}.result`, { state: out.state, ms: Date.now() - startedAt, chars: result.content[0]!.text.length, ...out.extra })
+    return result
   } catch (err) {
     logCall(`${tool}.error`, {
       ms: Date.now() - startedAt,
@@ -1759,7 +1763,6 @@ function registerT3Tools(server: McpServer): void {
         const projectId = project ? (await resolveProject(project)).id : undefined
         const target = await resolveThread(thread, projectId)
         const busy = isBusy(target.status)
-        const earlier = await uncollected(target.id)
         const cursor = nextSentAt()
         const late = logLate('t3_thread_send', { thread: target.id })
         const { ms, timedOut } = await runCli(['thread', 'send', '--json', target.id, '-'], {
@@ -1770,13 +1773,15 @@ function registerT3Tools(server: McpServer): void {
             late(outcome)
           },
         })
+        // Only now: a send that failed returns an error alone, and must not use up an earlier answer.
+        const earlier = timedOut ? '' : await uncollected(target.id)
         remember(target.id, cursor, message)
         if (timedOut) {
           return {
             text:
               `[t3 state=pending thread=${target.id} cursor="${cursor}"]\n` +
               `SPEAK: T3 is slow right now; your message to ${target.title} is still on its way.\n\n` +
-              `The send is still running and was not cut off. ${collectNext(target.id, cursor)}${earlier}`,
+              `The send is still running and was not cut off. ${collectNext(target.id, cursor)}`,
             state: 'pending',
             extra: { thread: target.id, busy, cliMs: ms },
           }
@@ -1827,12 +1832,12 @@ function registerT3Tools(server: McpServer): void {
           status = statusWord(rawStatus, target.known.pendingRequests)
           const sends = [...owedTo(target.id)]
           if (since !== undefined && !Number.isNaN(Date.parse(since)) && !sends.some(s => s.cursor === since)) {
-            sends.push({ cursor: since })
+            sends.push(sentWith(target.id, since))
           }
           // Nothing sent from here but the thread is busy: wait for the turn it is on.
           if (sends.length === 0 && isBusy(rawStatus) && target.known.pendingRequests === 0) {
-            const asked = [...(await readMessages(target.id, 50))].reverse().find(m => m.role === 'user')
-            if (asked?.at) sends.push({ cursor: asked.at })
+            const asked = await lastAskedAt(target.id)
+            if (asked) sends.push({ cursor: asked })
           }
           if (sends.length > 0) return awaitAnswer(target.id, name, sends, startedAt)
           all = await readMessages(target.id, Math.max(50, messages ?? 0))
@@ -1875,13 +1880,13 @@ function registerT3Tools(server: McpServer): void {
         }
         // An answer can be several messages of one turn.
         const runId = (lastReply as T3Message | undefined)?.runId
-        const answer = runId === undefined ? (lastReply ? [lastReply] : []) : all.filter(m => isWrittenReply(m) && (m as T3Message).runId === runId)
+        const answer = runId === undefined ? (lastReply ? [lastReply] : []) : await readRunReplies(target.id, runId)
         const whole = answer.map(m => (m.text ?? '').trim()).join('\n\n')
         const about = stale || unanswered ? ' It does not answer the newest message.' : ''
         const shown = all
           .slice(-(messages ?? 3))
           .map(m =>
-            answer.includes(m)
+            (runId === undefined ? m === lastReply : isWrittenReply(m) && (m as T3Message).runId === runId)
               ? `[${m.role}] (in the latest reply, whole above)`
               : `[${m.role ?? '?'}] ${(m.text ?? '').trim()}`,
           )
@@ -2046,7 +2051,6 @@ function registerT3Tools(server: McpServer): void {
         if (target.known && FINISHED.has(target.known.status ?? '')) {
           return idle(target.title, { status: target.known.status, source: 'db' })
         }
-        const earlier = await uncollected(target.id)
         const cursor = nextSentAt()
         const result = await steerThread(target.id, message, {
           timeoutMs: cliBudget(startedAt),
@@ -2067,7 +2071,11 @@ function registerT3Tools(server: McpServer): void {
           ...(result.revokeError ? { revokeFailed: true } : {}),
         }
         const reason = result.reason ?? ''
-        if (result.outcome === 'sent' || result.outcome === 'unconfirmed') remember(target.id, cursor, message)
+        let earlier = ''
+        if (result.outcome === 'sent' || result.outcome === 'unconfirmed') {
+          earlier = await uncollected(target.id)
+          remember(target.id, cursor, message)
+        }
         switch (result.outcome) {
           case 'idle':
             return idle(name, extra, revokeNote)

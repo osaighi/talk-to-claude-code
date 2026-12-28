@@ -20,11 +20,18 @@ const ACTIVE = new Set(['preparing', 'starting', 'running', 'queued', 'waiting']
 
 /** Sends whose answers have not been collected, oldest first. Shared by every client connection. */
 const owed = new Map<string, Sent[]>()
+/** Every send, collected or not: where one question's answer ends and the next one's begins. */
+const history = new Map<string, Sent[]>()
+
+/** The send behind a cursor, or just the cursor when it is from before a restart. */
+export const sentAt = (threadId: string, cursor: string): Sent =>
+  history.get(threadId)?.find(s => s.cursor === cursor) ?? { cursor }
 
 export const owedTo = (threadId: string): Sent[] => owed.get(threadId) ?? []
 
 export function remember(threadId: string, cursor: string, text: string): void {
   owed.set(threadId, [...owedTo(threadId), { cursor, text }])
+  history.set(threadId, [...(history.get(threadId) ?? []), { cursor, text }])
 }
 
 export function forget(threadId: string, cursor: string): void {
@@ -54,11 +61,15 @@ export async function checkSends(threadId: string, sends: Sent[]): Promise<Check
   const replies = new Set<ThreadSince['messages'][number]>()
   const out: Checked = { done: [], open: [], lost: [], replies: [], thread }
 
-  for (const sent of sends) {
+  const find = (sent: Sent) => {
     const needle = sent.text?.trim()
-    const mine = thread.messages.find(
+    return thread.messages.find(
       m => m.role === 'user' && m.at >= sent.cursor && (needle === undefined || m.text.includes(needle)),
     )
+  }
+
+  for (const sent of sends) {
+    const mine = find(sent)
     if (!mine) {
       if (Date.now() - Date.parse(sent.cursor) > LOST_AFTER_MS) out.lost.push(sent)
       else out.open.push(sent)
@@ -76,11 +87,19 @@ export async function checkSends(threadId: string, sends: Sent[]): Promise<Check
       continue
     }
     out.done.push(sent)
+    // The answer ends where the turn for the next thing sent from here begins.
+    const after = (history.get(threadId) ?? []).find(s => s.cursor > sent.cursor)
+    const next = after && find(after)
+    const nextRun = next?.runId === undefined ? undefined : runs.get(next.runId)
     for (const reply of since) {
       const by = reply.runId === undefined ? undefined : runs.get(reply.runId)
       // Not the tail of an earlier turn, and not a later turn still being written.
       if (by && run && by.requestedAt < run.requestedAt) continue
       if (by && ACTIVE.has(by.status)) continue
+      // A message steered into this same turn shares its answer.
+      if (next && next.runId !== mine.runId) {
+        if (by && nextRun ? by.requestedAt >= nextRun.requestedAt : reply.at >= next.at) continue
+      }
       replies.add(reply)
     }
   }

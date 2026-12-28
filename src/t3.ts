@@ -445,6 +445,33 @@ export function readMessages(threadId: string, limit: number): Promise<T3Message
   )
 }
 
+/** Every written reply of one turn, however many there are. */
+export function readRunReplies(threadId: string, runId: string): Promise<T3Message[]> {
+  return withDb(query =>
+    query(
+      "select json_extract(payload_json, '$.text') as text from orchestration_v2_projection_messages " +
+        "where thread_id = ? and role = 'assistant' and json_extract(payload_json, '$.runId') = ? " +
+        "and instr(coalesce(json_extract(payload_json, '$.id'), ''), '%3Athinking%3A') = 0 order by created_at",
+      threadId,
+      runId,
+    )
+      .map(row => ({ role: 'assistant', text: String(row.text ?? ''), runId }))
+      .filter(isWrittenReply),
+  )
+}
+
+/** When the thread was last sent a message. */
+export function lastAskedAt(threadId: string): Promise<string | undefined> {
+  return withDb(query => {
+    const rows = query(
+      "select created_at as at from orchestration_v2_projection_messages where thread_id = ? and role = 'user' " +
+        'order by created_at desc limit 1',
+      threadId,
+    )
+    return typeof rows[0]?.at === 'string' ? rows[0].at : undefined
+  })
+}
+
 export interface ThreadSince {
   messages: { role: string; text: string; at: string; runId?: string }[]
   runs: { id: string; status: string; requestedAt: string }[]
