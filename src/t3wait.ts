@@ -87,17 +87,19 @@ export async function checkSends(threadId: string, sends: Sent[]): Promise<Check
       continue
     }
     out.done.push(sent)
-    // The answer ends where the turn for the next thing sent from here begins.
-    const after = (history.get(threadId) ?? []).find(s => s.cursor > sent.cursor)
-    const next = after && find(after)
+    // The answer ends where the next turn started from here begins. A message
+    // steered into this same turn shares its answer, so look past those.
+    const next = (history.get(threadId) ?? [])
+      .filter(s => s.cursor > sent.cursor)
+      .map(find)
+      .find(m => m !== undefined && (m.runId === undefined || m.runId !== mine.runId))
     const nextRun = next?.runId === undefined ? undefined : runs.get(next.runId)
     for (const reply of since) {
       const by = reply.runId === undefined ? undefined : runs.get(reply.runId)
       // Not the tail of an earlier turn, and not a later turn still being written.
       if (by && run && by.requestedAt < run.requestedAt) continue
       if (by && ACTIVE.has(by.status)) continue
-      // A message steered into this same turn shares its answer.
-      if (next && next.runId !== mine.runId) {
+      if (next) {
         if (by && nextRun ? by.requestedAt >= nextRun.requestedAt : reply.at >= next.at) continue
       }
       replies.add(reply)
