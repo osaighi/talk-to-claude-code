@@ -136,7 +136,8 @@ try {
   // A retired name that does not exist yet is refused too, never created.
   rmSync(path.join(tracking, 'done.md'))
   delete seeded['done.md']
-  for (const p of ['done.md', 'briefs/new/fresh.md', 'BRIEFS/fresh.md']) {
+  // Another case names the same folder only on Windows.
+  for (const p of ['done.md', 'briefs/new/fresh.md', ...(IS_WIN ? ['BRIEFS/fresh.md'] : [])]) {
     const w = await call('write_file', { path: p, content: 'x', mode: 'create_only' })
     check(refused(w) && !existsSync(path.join(tracking, p)), `write_file refuses missing "${p}" and creates nothing`, w.text)
     const r = await call('read_file', { path: `AgenticBizGenerator/tracking/${p}` })
@@ -155,7 +156,7 @@ try {
   check(/retired tracking/.test(list.text), 'list_files says retired entries were hidden', list.text)
   const rootList = await call('list_files', { recursive: true })
   check(!rootList.isError && !/tracking\/(open-items|usage-log|t3-state|briefs)/.test(rootList.text), 'a recursive list from the files root hides them too', rootList.text)
-  for (const p of ['AgenticBizGenerator/tracking/briefs', path.join(tracking, 'BRIEFS'), 'AgenticBizGenerator/tracking/briefs/sub']) {
+  for (const p of ['AgenticBizGenerator/tracking/briefs', path.join(tracking, IS_WIN ? 'BRIEFS' : 'briefs'), 'AgenticBizGenerator/tracking/briefs/sub']) {
     const l = await call('list_files', { path: p })
     check(refused(l), `list_files refuses "${p}"`, l.text)
   }

@@ -213,7 +213,6 @@ try {
   const otherDrive = IS_WIN ? (rootDrive === 'Q' ? 'R' : 'Q') : ''
   const escapes = [
     '../elsewhere/secret.txt',
-    '..\\elsewhere\\secret.txt',
     'a/../../elsewhere/secret.txt',
     '../../outside/secret.txt',
     '../tracking-other/secret.txt',
@@ -238,7 +237,8 @@ try {
     'ji',
     'hl.txt',
   ]
-  if (IS_WIN) escapes.push(`${otherDrive}:\\x.txt`, `${otherDrive}:x.txt`, 'existing.txt:stream', `${tracking}-OTHER\\secret.txt`.toUpperCase())
+  // A backslash separates folders only on Windows; elsewhere it is part of a file name.
+  if (IS_WIN) escapes.push('..\\elsewhere\\secret.txt', `${otherDrive}:\\x.txt`, `${otherDrive}:x.txt`, 'existing.txt:stream', `${tracking}-OTHER\\secret.txt`.toUpperCase())
   else escapes.push('/etc/x.txt', '/tmp/x.txt')
   if (fileLinks) escapes.push('fl.txt', 'fli.txt')
   const appendOnly = new Set(['hl.txt'])
